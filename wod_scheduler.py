@@ -30,6 +30,25 @@ load_dotenv(os.path.join(os.path.dirname(__file__), '.env'))
 DEBUG_PORT = 9222
 # 配置常量：WoD 物品页面 URL
 WOD_ITEM_URL = "https://delta.world-of-dungeons.org/wod/spiel/hero/items.php"
+# 配置常量：WoD 团队仓库视图 URL（物品页的 groupcellar_2 视图）
+WOD_GROUPCELLAR2_URL = "https://delta.world-of-dungeons.org/wod/spiel/hero/items.php?view=groupcellar_2"
+# 配置常量：WoD 宝库视图 URL（物品页的 groupcellar 视图）
+WOD_GROUPCELLAR_URL = "https://delta.world-of-dungeons.org/wod/spiel/hero/items.php?view=groupcellar"
+
+# 托付功能的仓库类视图上下文：同一套"筛选→移交"表单，控件前缀随视图变化
+# （团仓=groupcellar_2→item_5，宝库=groupcellar→item_4，命名参考油猴脚本映射）
+CELLAR_VIEW_CTX = {
+    "groupcellar2": {
+        "url": WOD_GROUPCELLAR2_URL,
+        "label": "团仓",
+        "owner_select": "item_5owner",
+    },
+    "groupcellar": {
+        "url": WOD_GROUPCELLAR_URL,
+        "label": "宝库",
+        "owner_select": "item_4owner",
+    },
+}
 # 配置常量：WoD 登录页面 URL
 WOD_LOGIN_URL = "https://delta.world-of-dungeons.org/wod/spiel/login.php"
 
@@ -37,6 +56,8 @@ WOD_LOGIN_URL = "https://delta.world-of-dungeons.org/wod/spiel/login.php"
 WOD_USERNAME = os.getenv('WOD_USERNAME', '')
 # 从环境变量读取密码，默认为空字符串
 WOD_PASSWORD = os.getenv('WOD_PASSWORD', '')
+# 团仓托付功能：仓管英雄名（可用环境变量 WOD_GROUP_KEEPER 覆盖，未配置时默认 BOOM~）
+WOD_GROUP_KEEPER = os.getenv('WOD_GROUP_KEEPER', 'BOOM~')
 
 # ===== 卖出记录配置 =====
 # 页面 localStorage 键（跨导航保留的采集缓冲）
@@ -617,6 +638,30 @@ class WoDAutomation:
         await self.wait_for_page(extra_wait=2)
         # 记录导航完成日志
         self.log("INFO", f"导航完成，当前 URL: {self.page.url}")
+
+    async def _read_owner_options(self, owner_select):
+        """读取仓库类视图"仅显示拥有者"下拉的选项列表
+
+        owner_select: 拥有者下拉控件名（团仓 item_5owner / 宝库 item_4owner），
+        选项为团队成员（value=hero_id，文本=英雄名），首项为空（不过滤）。
+        返回 [{value, label}, ...]，找不到时抛出异常。
+        """
+        # 等待拥有者下拉出现
+        select = self.page.locator(f'select[name="{owner_select}"]')
+        await select.wait_for(timeout=30000)
+        # 读取全部选项（value 与显示文本）
+        options = await select.evaluate(
+            """el => [...el.options].map(o => ({
+                value: o.value,
+                label: (o.textContent || '').trim(),
+            }))"""
+        )
+        # 记录读取结果
+        self.log("INFO", f"拥有者下拉共{len(options)}个选项")
+        for opt in options:
+            self.log("INFO", f"  拥有者: {opt['label']} (id={opt['value'] or '空'})")
+        # 返回选项列表
+        return options
 
     async def _has_login_form(self):
         """统一检测页面是否有登录表单，返回表单信息字典"""
@@ -1333,6 +1378,290 @@ class WoDAutomation:
         await self._move_filtered_to(
             "团队物品入宝库", self.filter_group_items, "go_group", "宝库"
         )
+
+    async def _filter_cellar_by_owner(self, owner_select, owner):
+        """仓库类视图按拥有者筛选：拥有者下拉选择成员 → 点击开始搜索
+
+        owner_select: 拥有者下拉控件名；owner: _read_owner_options 返回的选项
+        """
+        # 拥有者下拉选择该成员
+        select = self.page.locator(f'select[name="{owner_select}"]')
+        await select.wait_for(timeout=30000)
+        await select.select_option(owner["value"])
+        await self.wait_for_page(extra_wait=1)
+
+        # 点击开始搜索，等待筛选结果页面加载
+        await self.page.wait_for_selector("text=开始搜索", timeout=30000)
+        await self.page.locator("text=开始搜索").click()
+        await self.wait_for_page(extra_wait=2)
+        # 记录筛选完成日志
+        self.log("INFO", f"已按拥有者[{owner['label']}]筛选完成")
+
+    async def _find_handover_setter(self):
+        """定位"移交给"列表头全选框，返回 (全选框locator, 行内复选框前缀)
+
+        团仓/宝库视图该列同构，但复选框名随视图不同（团仓为
+        cb_sndgrp2_setter[3]，宝库前缀不同），因此按表头单元格文本
+        "移交给"动态定位，行内前缀由全选框名去掉 _setter[N] 推导
+        （cb_sndgrp2_setter[3] → cb_sndgrp2[）。
+        找不到时返回 (None, None)。
+        """
+        # 按表头文本定位"移交给"单元格
+        cell = self.page.locator(
+            'xpath=//thead//*[self::td or self::th]'
+            '[contains(normalize-space(.), "移交给")]'
+        ).first
+        # 单元格不存在（该视图无物品表格）时直接返回
+        if await cell.count() == 0:
+            return None, None
+        # 单元格内的全选复选框
+        setter = cell.locator('input[type=checkbox]').first
+        if await setter.count() == 0:
+            return None, None
+        # 由全选框名推导行内复选框前缀
+        prefix = None
+        name = await setter.get_attribute("name")
+        if name and "_setter" in name:
+            prefix = name.split("_setter")[0] + "["
+        # 返回全选框与行内前缀
+        return setter, prefix
+
+    async def _check_handover_all(self):
+        """勾选"移交给"列的表头全选框，返回 (是否成功, 行内复选框前缀)
+
+        onclick 是客户端 JS setCheckboxes，不触发表单提交。
+        找不到全选框（= 该成员无可移交物品）时返回 (False, None)。
+        """
+        try:
+            # 定位全选框并推导行内前缀
+            setter, prefix = await self._find_handover_setter()
+            # 检查全选框是否存在
+            if setter is not None:
+                # 勾选全选框（客户端 JS 联动本列所有行内复选框）
+                await setter.click(timeout=30000)
+                await self.wait_for_page(extra_wait=1)
+                # 返回成功与行内前缀
+                return True, prefix
+            # 页面上没有全选框，说明该成员没有可移交的物品
+            self.log("INFO", "当前页面没有'移交给'全选框，该成员无可移交物品")
+            # 返回失败
+            return False, None
+        except Exception:
+            # 未找到复选框，记录警告日志
+            self.log("WARNING", "'移交给'全选框未找到，跳过")
+            # 返回失败
+            return False, None
+
+    async def _select_handover_target(self, keeper):
+        """在"移交给"下拉中选择移交目标（仓管）
+
+        该下拉位于"移交给"表头单元格内。页面有多处同名 dummy 下拉
+        （thead/tfoot 的位置列移动目标等），必须按单元格文本作用域定位。
+        选项 value 为成员 hero_id。
+        """
+        # 按"移交给"表头单元格定位下拉
+        select = self.page.locator(
+            'xpath=//thead//*[self::td or self::th]'
+            '[contains(normalize-space(.), "移交给")]'
+            '//select[@name="dummy"]'
+        )
+        # 等待下拉出现
+        await select.wait_for(timeout=30000)
+        # 选择仓管（onchange 会联动已勾选项的移交目标）
+        await select.select_option(keeper["value"])
+        await self.wait_for_page(extra_wait=1)
+        # 记录选择日志
+        self.log("INFO", f"移交目标已选择: {keeper['label']}")
+
+    async def _get_groupcellar_pagination(self):
+        """读取团仓筛选视图分页信息，返回 {"cur": 当前页, "total": 总页数}
+
+        分页按钮值形如 =N=：当前页按钮 name=dummy（不可点击），其余页
+        按钮为 ITEMS_GROUPCELLAR_PAGE[K]，因此不能按 name 过滤；
+        全部 =N= 中最大值为总页数，name=dummy 的为当前页。
+        读取失败返回 {"cur": None, "total": None}。
+        """
+        try:
+            return await self.page.evaluate("""() => {
+                let cur = null, total = null;
+                for (const b of document.querySelectorAll('input[type=submit]')) {
+                    const m = (b.value || '').match(/=\\s*(\\d+)\\s*=/);
+                    if (!m) continue;
+                    const n = parseInt(m[1], 10);
+                    if (total === null || n > total) total = n;
+                    if (b.name === 'dummy' && (cur === null || n < cur)) cur = n;
+                }
+                return {cur: cur, total: total};
+            }""")
+        except Exception:
+            return {"cur": None, "total": None}
+
+    async def _count_checked_handover(self, row_prefix):
+        """统计当前页"移交给"列已勾选的物品数（读取失败返回 0）
+
+        row_prefix: 行内复选框名前缀（如 cb_sndgrp2[，由 _find_handover_setter 推导）
+        """
+        try:
+            return await self.page.evaluate(
+                """prefix => [...document.querySelectorAll('input[type=checkbox]')]
+                    .filter(c => c.name.startsWith(prefix) && c.checked).length""",
+                row_prefix,
+            )
+        except Exception:
+            return 0
+
+    async def _get_hero_name(self):
+        """读取当前操作英雄名（物品表单隐藏域 heldenname），读取失败返回 None"""
+        try:
+            return await self.page.evaluate(
+                """() => {
+                    const el = document.querySelector('input[name="heldenname"]');
+                    return el ? el.value : null;
+                }"""
+            )
+        except Exception:
+            return None
+
+    async def _apply_handover(self):
+        """点击"应用改动"提交移交，返回提交后的总页数"""
+        # 等待应用改动按钮出现
+        await self.page.wait_for_selector('input[value="应用改动"]', timeout=30000)
+        # 点击超时放宽到10分钟：一次移交最多150件物品，服务器繁忙时
+        # 表单提交的跳转响应可能远超默认30秒（点击本身已成功，
+        # 卡住的是等待页面跳转完成）
+        await self.page.locator('input[value="应用改动"]').first.click(timeout=600000)
+        # 等待页面彻底加载完成（网络空闲+DOM+额外等待+错误页检测）
+        await self.wait_for_page(extra_wait=2)
+        # 返回提交后的总页数
+        pag = await self._get_groupcellar_pagination()
+        return pag["total"]
+
+    async def entrust_groupcellar_to_keeper(self, keeper_name=None):
+        """一键：团队仓库的物品全部托付给仓管"""
+        await self._entrust_cellar_to_keeper(
+            CELLAR_VIEW_CTX["groupcellar2"], keeper_name
+        )
+        self.log("INFO", "【团仓托付仓管】全部完成")
+
+    async def entrust_treasury_to_keeper(self, keeper_name=None):
+        """一键：宝库的物品全部托付给仓管（与团仓同流程，宝库视图）"""
+        await self._entrust_cellar_to_keeper(
+            CELLAR_VIEW_CTX["groupcellar"], keeper_name
+        )
+        self.log("INFO", "【宝库托付仓管】全部完成")
+
+    async def _entrust_cellar_to_keeper(self, ctx, keeper_name=None):
+        """通用：仓库类视图（团仓/宝库）的物品全部托付给仓管
+
+        先进入对应仓库页面，然后逐个筛选非仓管成员的物品，
+        多轮"全选移交列→选目标→应用改动"，直到全部移交给仓管。
+        ctx: CELLAR_VIEW_CTX 中的视图上下文（url/label/owner_select）
+        keeper_name: 仓管英雄名；不传时用配置 WOD_GROUP_KEEPER（默认 BOOM~）
+        """
+        # 视图标签与仓管名称（入参优先，其次环境变量配置，默认 BOOM~）
+        label = ctx["label"]
+        keeper_name = keeper_name or WOD_GROUP_KEEPER
+
+        # 第一步：页面定位到对应仓库页面
+        self.log("INFO", f"正在导航到{label}页面: {ctx['url']}")
+        await self.page.goto(ctx["url"], wait_until="domcontentloaded", timeout=300000)
+        # 等待页面加载完成，额外等待 2 秒
+        await self.wait_for_page(extra_wait=2)
+        self.log("INFO", f"导航完成，当前 URL: {self.page.url}")
+        # 操作英雄名（表单隐藏域 heldenname，用于日志记录操作人员）
+        hero_name = await self._get_hero_name()
+        self.log("INFO", f"操作英雄: {hero_name or '未知'}，仓管: {keeper_name}")
+
+        # 第二步：找到"仅显示拥有者"下拉并读取选项
+        owner_options = await self._read_owner_options(ctx["owner_select"])
+
+        # 第三步：确定仓管（名字去空白比较），并按下拉顺序排出非仓管成员
+        def _norm(s):
+            return re.sub(r"\s+", "", s or "")
+
+        keeper = next(
+            (o for o in owner_options if _norm(o["label"]) == _norm(keeper_name)),
+            None,
+        )
+        if keeper is None:
+            raise Exception(f"拥有者下拉中未找到仓管[{keeper_name}]")
+        # 跳过首项空值（不过滤），按下拉原顺序取非仓管成员
+        members = [o for o in owner_options[1:] if o["value"] != keeper["value"]]
+        self.log("INFO", f"待托付成员顺序: {' → '.join(o['label'] for o in members)}")
+
+        # 第四步：按顺序处理每个非仓管成员：筛选其物品 → 多轮移交直到移完
+        for member in members:
+            self.log("INFO", f"--- 处理成员: {member['label']} ---")
+            # 下拉选择该成员并点击开始搜索
+            await self._filter_cellar_by_owner(ctx["owner_select"], member)
+            # 本成员累计移交件数
+            member_count = 0
+            # 连续"应用后总页数未减少"的轮次（防卡死）
+            stall_count = 0
+            # 单成员轮次上限（每轮移走1页最多150件，100轮=1.5万件）
+            max_rounds = 100
+            for round_no in range(1, max_rounds + 1):
+                # 全选"移交给"列；无全选框 = 已移完或本就无物品，正常结束不报错
+                checked, row_prefix = await self._check_handover_all()
+                if not checked:
+                    if round_no == 1:
+                        self.log("INFO", f"[{member['label']}]无物品，跳过")
+                    else:
+                        self.log(
+                            "INFO",
+                            f"[{member['label']}]物品已全部移交（共{round_no - 1}轮）",
+                        )
+                    break
+                # 本页勾选件数与当前进度（当前x页/总x页）
+                page_count = await self._count_checked_handover(row_prefix)
+                pag = await self._get_groupcellar_pagination()
+                self.log(
+                    "INFO",
+                    f"[{label}·{member['label']}]第{round_no}轮勾选{page_count}件，"
+                    f"进度: 第{pag['cur']}页/共{pag['total']}页",
+                )
+                # 在"移交给"下拉中选择仓管为移交目标
+                await self._select_handover_target(keeper)
+                # 点击应用改动提交移交
+                total_after = await self._apply_handover()
+                member_count += page_count
+                # 防卡死：应用后总页数未减少（移交未生效），连续2轮则停止该成员
+                if (
+                    pag["total"] is not None
+                    and total_after is not None
+                    and total_after >= pag["total"]
+                ):
+                    stall_count += 1
+                    self.log(
+                        "WARNING",
+                        f"第{round_no}轮应用后总页数未减少"
+                        f"（{pag['total']} → {total_after}），连续无进展{stall_count}次",
+                    )
+                    if stall_count >= 2:
+                        self.log(
+                            "WARNING",
+                            f"[{member['label']}]连续{stall_count}轮移交无进展，停止处理该成员",
+                        )
+                        break
+                else:
+                    stall_count = 0
+            else:
+                # 轮次用尽仍未结束（break 未触发），提前结束防止死循环
+                self.log(
+                    "WARNING",
+                    f"[{member['label']}]已达单成员轮次上限{max_rounds}，提前结束",
+                )
+            # 成员移交汇总：操作人员 谁的多少东西给了谁
+            self.log(
+                "INFO",
+                f"### 移交汇总: {hero_name or '?'} 将 [{label}·{member['label']}] 的 "
+                f"{member_count} 件物品移交给 {keeper['label']}",
+            )
+
+        # 收尾：导航回该仓库页清除筛选，恢复默认视图
+        self.log("INFO", f"收尾: 导航回{label}页清除筛选")
+        await self.page.goto(ctx["url"], wait_until="domcontentloaded", timeout=300000)
+        await self.wait_for_page(extra_wait=2)
 
 
     # 异步方法：切换到下一个英雄

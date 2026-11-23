@@ -4,3 +4,8 @@
 *.pyc
 .claude
 worldview/worldSing
+# wod_native 本地凭据与运行状态
+wod_native/config.json
+wod_native/state.json
+wod_native/__pycache__/
+.idea

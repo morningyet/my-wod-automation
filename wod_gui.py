@@ -200,35 +200,60 @@ class WoDGUI:
         )
         self.btn_next_hero.pack(side="left", expand=True, fill="x", padx=(3, 0))
 
-        # 第三行：一键 仓库耗材全部入团仓（多轮移动，执行时间可能较长）
+        # ===== 一键操作区（移动类 + 托付类） =====
+        # 一键第一行：耗材入团仓 + 镶嵌入团仓
+        onekey_row1 = ctk.CTkFrame(manual_frame, fg_color="transparent")
+        onekey_row1.pack(fill="x", padx=10, pady=(2, 0))
+
         self.btn_consumables_to_group = ctk.CTkButton(
-            manual_frame,
-            text="仓库耗材全部入团仓",
+            onekey_row1,
+            text="耗材入团仓",
             command=self.manual_consumables_to_group,
             height=28,
             state="disabled"
         )
-        self.btn_consumables_to_group.pack(fill="x", padx=10, pady=(2, 2))
+        self.btn_consumables_to_group.pack(side="left", expand=True, fill="x", padx=(0, 3))
 
-        # 第四行：一键 镶嵌材料全部入团仓
         self.btn_pieces_to_group = ctk.CTkButton(
-            manual_frame,
-            text="镶嵌材料全部入团仓",
+            onekey_row1,
+            text="镶嵌入团仓",
             command=self.manual_pieces_to_group,
             height=28,
             state="disabled"
         )
-        self.btn_pieces_to_group.pack(fill="x", padx=10, pady=2)
+        self.btn_pieces_to_group.pack(side="left", expand=True, fill="x", padx=(3, 0))
 
-        # 第五行：一键 团队物品全部入宝库
+        # 一键第二行：团队物品入宝库（通栏）
         self.btn_group_items_to_treasury = ctk.CTkButton(
             manual_frame,
-            text="团队物品全部入宝库",
+            text="团队物品入宝库",
             command=self.manual_group_items_to_treasury,
             height=28,
             state="disabled"
         )
-        self.btn_group_items_to_treasury.pack(fill="x", padx=10, pady=(2, 10))
+        self.btn_group_items_to_treasury.pack(fill="x", padx=10, pady=2)
+
+        # 一键第三行：团仓托付仓管 + 宝库托付仓管
+        onekey_row2 = ctk.CTkFrame(manual_frame, fg_color="transparent")
+        onekey_row2.pack(fill="x", padx=10, pady=(2, 10))
+
+        self.btn_entrust_keeper = ctk.CTkButton(
+            onekey_row2,
+            text="团仓托付仓管",
+            command=self.manual_entrust_keeper,
+            height=28,
+            state="disabled"
+        )
+        self.btn_entrust_keeper.pack(side="left", expand=True, fill="x", padx=(0, 3))
+
+        self.btn_treasury_entrust_keeper = ctk.CTkButton(
+            onekey_row2,
+            text="宝库托付仓管",
+            command=self.manual_treasury_entrust_keeper,
+            height=28,
+            state="disabled"
+        )
+        self.btn_treasury_entrust_keeper.pack(side="left", expand=True, fill="x", padx=(3, 0))
 
         # ===== 自动出售区域 =====
         # 创建自动出售区域的框架
@@ -522,6 +547,8 @@ class WoDGUI:
         self.btn_consumables_to_group.configure(state="normal")
         self.btn_pieces_to_group.configure(state="normal")
         self.btn_group_items_to_treasury.configure(state="normal")
+        self.btn_entrust_keeper.configure(state="normal")
+        self.btn_treasury_entrust_keeper.configure(state="normal")
         self.btn_auto_sell.configure(state="normal")
         self.btn_auto_sell_all.configure(state="normal")
         self.btn_flush_sellable.configure(state="normal")
@@ -661,6 +688,20 @@ class WoDGUI:
         """一键：团队物品全部入宝库"""
         self._run_onekey(
             self.automation.move_group_items_to_treasury, "一键团队物品入宝库"
+        )
+
+    # 一键：团队仓库的物品全部托付给仓管
+    def manual_entrust_keeper(self):
+        """一键：团仓托付仓管"""
+        self._run_onekey(
+            self.automation.entrust_groupcellar_to_keeper, "一键团仓托付仓管"
+        )
+
+    # 一键：宝库的物品全部托付给仓管
+    def manual_treasury_entrust_keeper(self):
+        """一键：宝库托付仓管"""
+        self._run_onekey(
+            self.automation.entrust_treasury_to_keeper, "一键宝库托付仓管"
         )
 
     # 一键操作通用执行器：禁用按钮 → 后台执行 → 恢复按钮
@@ -969,6 +1010,8 @@ class WoDGUI:
         self.btn_consumables_to_group.configure(state=state)
         self.btn_pieces_to_group.configure(state=state)
         self.btn_group_items_to_treasury.configure(state=state)
+        self.btn_entrust_keeper.configure(state=state)
+        self.btn_treasury_entrust_keeper.configure(state=state)
         self.btn_auto_sell.configure(state=state)
         self.btn_auto_sell_all.configure(state=state)
         self.btn_flush_sellable.configure(state=state)

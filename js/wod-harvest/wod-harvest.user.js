@@ -4,7 +4,7 @@
 // @icon         http://info.world-of-dungeons.org/wod/css/WOD.gif
 // @namespace    morningyet
 // @author       morningyet
-// @description  一键收菜：自动清理超载背包、筛选耗材移入团队仓库、筛选镶嵌材料移入宝库、设置地城时间，循环处理所有英雄。支持间隔可设的定时收菜。内置可卖物品清单，可轮询所有英雄自动按NPC价出售。
+// @description  一键收菜：自动清理超载背包、筛选耗材移入团队仓库、筛选镶嵌材料移入宝库、设置地城时间，循环处理所有英雄。支持间隔可设的定时收菜。内置可卖物品清单，可轮询所有英雄自动按NPC价出售。一键整理：耗材/镶嵌入团仓、团队物品入宝库、团仓/宝库托付仓管（对应 Python GUI 五个一键功能）。
 // @description:en  One-click harvest: clean overloaded backpack, move consumables to group warehouse, socket materials to treasury, reduce dungeon time, loop all heroes. Configurable interval scheduling.
 // @match        http*://delta.world-of-dungeons.org/*
 // @match        http*://*.world-of-dungeons.org/*
@@ -12,7 +12,7 @@
 // @grant        GM_getValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_addStyle
-// @version      0.4.4
+// @version      0.5.0
 // @updateURL    https://raw.githubusercontent.com/morningyet/my-wod-automation/master/js/wod-harvest/wod-harvest.user.js
 // @downloadURL  https://raw.githubusercontent.com/morningyet/my-wod-automation/master/js/wod-harvest/wod-harvest.user.js
 // @run-at       document-end
@@ -46,7 +46,40 @@
     const KEY_PANEL_HIDDEN = 'harvest_panel_hidden';      // 面板整体隐藏开关（菜单里恢复）
     const KEY_PANEL_COLLAPSED = 'harvest_panel_collapsed'; // 面板收起/展开状态（—/+ 按钮，跨页面保持）
     const KEY_SELL_TASK = 'harvest_sell_task';     // 出售任务状态（与收菜任务同构，跨页面续跑）
+    const KEY_ONEKEY_TASK = 'harvest_onekey_task'; // 一键整理任务状态（跨页面续跑）
+    const KEY_KEEPER = 'harvest_keeper_name';      // 托付仓管英雄名（默认 BOOM~）
     const SELL_ROUND_GAP_MS = 3000;     // 出售每步之间的等待（对应 Python 版的 3 秒节奏）
+    const DEFAULT_KEEPER = 'BOOM~';     // 未配置时的默认仓管（对应 Python WOD_GROUP_KEEPER 默认值）
+    const ONEKEY_MOVE_MAX_ROUNDS = 400;   // 一键移动单功能轮次上限（对应 Python move_to_warehouse）
+    const ONEKEY_CELLAR_MAX_ROUNDS = 100; // 一键托付单成员轮次上限（每轮1页最多150件）
+
+    // 一键整理功能注册表（对应 Python GUI 的五个一键按钮）
+    // move 族：物品页筛选后多轮"全选→移动→应用"直到移完
+    // cellar 族：进入团仓/宝库视图，按拥有者逐成员把物品移交给仓管
+    const ONEKEY_FEATURES = {
+        consumables_to_group2: {
+            title: '耗材入团仓', flow: 'move',
+            filter: 'consumables', target: 'go_group_2', targetName: '团队仓库',
+        },
+        pieces_to_group2: {
+            title: '镶嵌入团仓', flow: 'move',
+            filter: 'pieces', target: 'go_group_2', targetName: '团队仓库',
+        },
+        group_items_to_group: {
+            title: '团队物品入宝库', flow: 'move',
+            filter: 'group_items', target: 'go_group', targetName: '宝库',
+        },
+        groupcellar2_keeper: {
+            title: '团仓托付仓管', flow: 'cellar',
+            viewUrl: '/wod/spiel/hero/items.php?view=groupcellar_2', viewLabel: '团仓',
+            ownerSelect: 'item_5owner',
+        },
+        groupcellar_keeper: {
+            title: '宝库托付仓管', flow: 'cellar',
+            viewUrl: '/wod/spiel/hero/items.php?view=groupcellar', viewLabel: '宝库',
+            ownerSelect: 'item_4owner',
+        },
+    };
 
     // ============================================================
     // 可卖物品清单（拷贝自 js/sellable-items.js，1192 条 @同步于2026-09-29）
@@ -1284,7 +1317,13 @@
     // 导航到物品页自救，新页面按已落盘的状态续跑
     // 出售任务的 step 以 sell_ 开头，落盘到独立的出售任务存储
     function isSellTask(t) { return t && typeof t.step === 'string' && t.step.startsWith('sell_'); }
-    function saveTaskAny(t) { isSellTask(t) ? setSellTask(t) : setTask(t); }
+    // 一键整理任务带 kind='onekey' 标记，落盘到独立存储
+    function isOneKeyTask(t) { return t && t.kind === 'onekey'; }
+    function saveTaskAny(t) {
+        if (isOneKeyTask(t)) setOneKeyTask(t);
+        else if (isSellTask(t)) setSellTask(t);
+        else setTask(t);
+    }
 
     async function clickNav(task, el, expectNav = false, waitMs = NAV_WAIT_MS) {
         if (task) saveTaskAny(task);
@@ -1491,6 +1530,11 @@
         const existing = getTask();
         if (existing && existing.running) {
             appendLog('WARNING', '已有任务在进行中，如需重开请先停止');
+            return false;
+        }
+        const oneKey = getOneKeyTask();
+        if (oneKey && oneKey.running) {
+            appendLog('WARNING', '一键任务进行中，请等其结束再收菜');
             return false;
         }
         if (!acquireOwnership()) {
@@ -2071,6 +2115,11 @@
             appendLog('WARNING', '收菜任务进行中，请等收菜结束再出售');
             return false;
         }
+        const oneKey = getOneKeyTask();
+        if (oneKey && oneKey.running) {
+            appendLog('WARNING', '一键任务进行中，请等其结束再出售');
+            return false;
+        }
         const existing = getSellTask();
         if (existing && existing.running) {
             appendLog('WARNING', '已有出售任务在进行中，如需重开请先停止');
@@ -2371,6 +2420,624 @@
     }
 
     // ============================================================
+    // 一键整理（对应 Python GUI 五个一键按钮：
+    //   耗材入团仓 / 镶嵌入团仓 / 团队物品入宝库 / 团仓托付仓管 / 宝库托付仓管）
+    // move 族：物品页筛选 → 多轮"全选→选目标→应用改动"直到移完
+    //   （对应 Python _move_filtered_to + move_to_warehouse 的循环版）
+    // cellar 族：进入团仓/宝库视图 → 读拥有者下拉 → 确定仓管 →
+    //   逐成员"筛选→多轮勾选移交列→选仓管→应用改动"（对应
+    //   Python entrust_groupcellar_to_keeper / entrust_treasury_to_keeper）
+    // ============================================================
+
+    // 一键任务结构：
+    // {
+    //   running: true,
+    //   kind: 'onekey',
+    //   feature: 'consumables_to_group2',  // ONEKEY_FEATURES 键
+    //   flow: 'move' | 'cellar',           // 决定步骤表与执行分支
+    //   step: 'ok_reset',                  // 当前步骤
+    //   sub: null,                         // 子状态：navigating/cb_done/searched/
+    //                                      //   setter_clicked/applied/finish_nav
+    //   roundNo: 0,                        // 当前轮次（每轮处理1页）
+    //   pagesBefore: null,                 // 应用前计数（LAGER_COUNT 或总页数）
+    //   stallCount: 0,                     // 连续无进展轮次（防卡死）
+    //   members: [], memberIdx: 0,         // cellar 族：待处理成员与下标
+    //   memberCount: 0,                    // cellar 族：本成员累计移交件数
+    //   keeper: null,                      // cellar 族：仓管 {value,label}
+    //   heroName: '',                      // 操作英雄名（日志记录操作人员）
+    //   pageRetries: 0,
+    //   startedAt: ts,
+    //   recovered: false,
+    // }
+
+    // move 族步骤表（ok_move 的 advance = 移动结束进入收尾）
+    const ONEKEY_MOVE_FLOW = {
+        ok_reset: 'ok_filter',
+        ok_filter: 'ok_move',
+        ok_move: 'ok_finish',
+        ok_finish: null,
+    };
+    // cellar 族步骤表（ok_member_end 动态路由：还有成员继续，全部完成则
+    // 直接改 step 到 ok_cellar_finish 并 wait_page，不走本表）
+    const ONEKEY_CELLAR_FLOW = {
+        ok_reset: 'ok_owners',
+        ok_owners: 'ok_filter_member',
+        ok_filter_member: 'ok_cellar_round',
+        ok_cellar_round: 'ok_member_end',
+        ok_member_end: 'ok_filter_member',
+        ok_cellar_finish: null,
+    };
+
+    function getOneKeyTask() { return gmGet(KEY_ONEKEY_TASK, null); }
+    function setOneKeyTask(t) { gmSet(KEY_ONEKEY_TASK, t); }
+    function clearOneKeyTask() { gmSet(KEY_ONEKEY_TASK, null); }
+
+    function startOneKey(featureKey) {
+        const feat = ONEKEY_FEATURES[featureKey];
+        if (!feat) return false;
+        if (!isLoggedInPage()) {
+            appendLog('ERROR', `【${feat.title}】当前未登录或不在游戏页面`);
+            return false;
+        }
+        const harvest = getTask();
+        if (harvest && harvest.running) {
+            appendLog('WARNING', `【${feat.title}】收菜任务进行中，请等其结束`);
+            return false;
+        }
+        const sellTask = getSellTask();
+        if (sellTask && sellTask.running) {
+            appendLog('WARNING', `【${feat.title}】出售任务进行中，请等其结束`);
+            return false;
+        }
+        const existing = getOneKeyTask();
+        if (existing && existing.running) {
+            appendLog('WARNING', `已有一键任务在进行中，如需重开请先停止`);
+            return false;
+        }
+        if (!acquireOwnership()) {
+            appendLog('WARNING', '任务正由其他标签页执行，本次忽略');
+            return false;
+        }
+        appendLog('INFO', `【${feat.title}】开始...`);
+        setOneKeyTask({
+            running: true, kind: 'onekey', feature: featureKey, flow: feat.flow,
+            step: 'ok_reset', sub: null,
+            roundNo: 0, pagesBefore: null, stallCount: 0,
+            members: [], memberIdx: 0, memberCount: 0, keeper: null, heroName: '',
+            pageRetries: 0, startedAt: Date.now(), recovered: false,
+        });
+        runNextOneKeyStep();
+        return true;
+    }
+
+    function stopOneKey(reason) {
+        clearOneKeyTask();
+        releaseOwnership();
+        appendLog('INFO', `一键任务已停止${reason ? '：' + reason : ''}`);
+        if (window.__wodHarvestPanel) window.__wodHarvestPanel.refreshStatus();
+    }
+
+    function finishOneKey(task) {
+        const feat = ONEKEY_FEATURES[task.feature];
+        const mins = Math.max(1, Math.round((Date.now() - task.startedAt) / 60000));
+        appendLog('INFO', `【${feat.title}】完成! 耗时 ${mins} 分钟`);
+        clearOneKeyTask();
+        releaseOwnership();
+        if (window.__wodHarvestPanel) window.__wodHarvestPanel.refreshStatus();
+    }
+
+    async function runNextOneKeyStep() {
+        heartbeat();
+        const task = getOneKeyTask();
+        if (!task || !task.running) return;
+
+        // 总超时保护（与收菜/出售共用上限）
+        if (Date.now() - task.startedAt > TASK_TIMEOUT_MS) {
+            appendLog('ERROR', '一键任务超时（6小时），自动终止');
+            stopOneKey('超时');
+            return;
+        }
+
+        let result;
+        try {
+            result = await execOneKeyStep(task);
+        } catch (e) {
+            appendLog('ERROR', `一键步骤 ${task.step} 出错: ${e && e.message}`);
+            console.error('[WoD收菜]', e);
+            stopOneKey('出错终止');
+            return;
+        }
+
+        if (result === 'halt') {
+            stopOneKey('流程异常终止');
+            return;
+        }
+        if (result === 'done') {
+            finishOneKey(task);
+            return;
+        }
+        if (result === 'advance') {
+            const next = (task.flow === 'cellar' ? ONEKEY_CELLAR_FLOW : ONEKEY_MOVE_FLOW)[task.step];
+            if (!next) {
+                finishOneKey(task);
+                return;
+            }
+            task.step = next;
+            task.sub = null;
+        }
+        // advance/repeat/wait_page 统一落盘（wait_page 场景下点击前已保存，
+        // 新页面凭存档续跑）
+        saveTaskAny(task);
+        if (result === 'wait_page') return;
+        await sleep(STEP_GAP_MS);
+        runNextOneKeyStep(); // advance / repeat 同页继续
+    }
+
+    async function execOneKeyStep(task) {
+        const feat = ONEKEY_FEATURES[task.feature];
+        if (!feat) {
+            appendLog('ERROR', `未知一键功能: ${task.feature}`);
+            return 'halt';
+        }
+        if (task.flow === 'move') {
+            switch (task.step) {
+                case 'ok_reset': return okMoveReset(task, feat);
+                case 'ok_filter': return okMoveFilter(task, feat);
+                case 'ok_move': return okMoveLoop(task, feat);
+                case 'ok_finish': return okFinishNav(task, feat, ITEM_URL_PATH);
+            }
+        } else {
+            switch (task.step) {
+                case 'ok_reset': return okCellarReset(task, feat);
+                case 'ok_owners': return okCellarOwners(task, feat);
+                case 'ok_filter_member': return okCellarFilter(task, feat);
+                case 'ok_cellar_round': return okCellarRound(task, feat);
+                case 'ok_member_end': return okCellarMemberEnd(task, feat);
+                case 'ok_cellar_finish': return okCellarFinish(task, feat);
+            }
+        }
+        appendLog('ERROR', `未知一键步骤: ${task.step}`);
+        return 'halt';
+    }
+
+    // 读取物品表单隐藏域 ITEMS_LAGER_COUNT（对应 Python _get_lager_count）
+    function readLagerCount() {
+        const el = document.querySelector('input[name="ITEMS_LAGER_COUNT"]');
+        if (!el) return null;
+        const n = parseInt(el.value, 10);
+        return isNaN(n) ? null : n;
+    }
+
+    // 读取团仓/宝库视图分页（对应 Python _get_groupcellar_pagination）：
+    // 分页按钮值形如 =N=，当前页按钮 name=dummy（不可点），其余页为
+    // ITEMS_GROUPCELLAR_PAGE[K]，不能按 name 过滤；最大 N 为总页数
+    function readCellarPagination() {
+        let cur = null, total = null;
+        document.querySelectorAll('input[type=submit]').forEach(b => {
+            const m = (b.value || '').match(/=\s*(\d+)\s*=/);
+            if (!m) return;
+            const n = parseInt(m[1], 10);
+            if (total === null || n > total) total = n;
+            if (b.name === 'dummy' && (cur === null || n < cur)) cur = n;
+        });
+        return { cur: cur, total: total };
+    }
+
+    // 动态定位"移交给"列表头全选框（对应 Python _find_handover_setter）：
+    // 团仓/宝库该列同构但复选框名不同（团仓 cb_sndgrp2_setter[3]），
+    // 按表头单元格文本"移交给"定位，行内前缀由全选框名去掉 _setter[N] 推导
+    function findHandoverSetter() {
+        const cells = document.querySelectorAll('thead td, thead th');
+        for (const cell of cells) {
+            if (!(cell.textContent || '').includes('移交给')) continue;
+            const cb = cell.querySelector('input[type=checkbox]');
+            if (!cb) return { setter: null, prefix: null, targetSel: null };
+            const name = cb.name || '';
+            const prefix = name.indexOf('_setter') >= 0 ? name.split('_setter')[0] + '[' : null;
+            return { setter: cb, prefix: prefix, targetSel: cell.querySelector('select[name="dummy"]') };
+        }
+        return { setter: null, prefix: null, targetSel: null };
+    }
+
+    // ----- move 族步骤 -----
+
+    // 导航到物品页重置筛选（对应 Python _move_filtered_to 开头的
+    // navigate_to_items；筛选状态跨页面保留，必须先重置）
+    async function okMoveReset(task, feat) {
+        if (task.sub === 'navigating') {
+            task.sub = null;
+            appendLog('INFO', `【${feat.title}】筛选已重置`);
+            return 'advance';
+        }
+        appendLog('INFO', `【${feat.title}】导航到物品页重置筛选...`);
+        task.sub = 'navigating';
+        armLoadWatchdog();
+        location.href = ITEM_URL_PATH;
+        return 'wait_page';
+    }
+
+    // 筛选（对应 Python filter_seconds / filter_pieces / filter_group_items）：
+    // 子状态 null →(勾选筛选框)→ 'cb_done' →(点开始搜索)→ 'searched' → 完成
+    async function okMoveFilter(task, feat) {
+        await sleep(EXTRA_WAIT_MS);
+        if (task.sub === 'searched') {
+            appendLog('INFO', `【${feat.title}】筛选完成`);
+            return 'advance';
+        }
+
+        if (task.sub !== 'cb_done') {
+            appendLog('INFO', `【${feat.title}】正在筛选...`);
+            let sel;
+            if (feat.filter === 'group_items') {
+                // 团队物品 radio：勾选即触发表单提交刷新
+                sel = 'input[name="item_3group_item"][value="yes"]';
+            } else if (feat.filter === 'consumables') {
+                sel = 'input[name="item_3usage_item"][value="yes"]';
+            } else {
+                sel = 'input[name="item_3usage_item"][value=""]';
+            }
+            const cb = await waitForSelector(sel, 60000);
+            if (!cb) {
+                appendLog('WARNING', '筛选控件未找到，跳过筛选');
+                return 'advance';
+            }
+            if (!cb.checked) {
+                task.sub = 'cb_done'; // 若点击触发刷新，新页面续跑点搜索
+                if (await clickNav(task, cb)) return 'wait_page';
+                await sleep(500);
+            }
+        }
+
+        // 镶嵌材料：还需设置镶嵌槽下拉为 -1（新页面续跑时同样执行）
+        if (feat.filter === 'pieces') {
+            const sockets = document.querySelector('select[name="item_3sockets"]');
+            if (sockets) {
+                sockets.value = '-1';
+                sockets.dispatchEvent(new Event('change', { bubbles: true }));
+                await sleep(500);
+            } else {
+                appendLog('WARNING', '镶嵌槽筛选下拉框未找到');
+            }
+        }
+
+        const searchBtn = findSearchButton();
+        if (!searchBtn) {
+            appendLog('WARNING', '搜索按钮未找到，跳过筛选');
+            return 'advance';
+        }
+        task.sub = 'searched';
+        if (await clickNav(task, searchBtn, true)) return 'wait_page';
+        return 'advance'; // 未导航（异常）：视为已筛选，继续移动
+    }
+
+    // 多轮"全选→选目标→应用改动"（对应 Python move_to_warehouse 的循环版：
+    // 物品被移走后后续页补位到第1页，停留在第1页循环到全选框消失）
+    async function okMoveLoop(task, feat) {
+        await sleep(EXTRA_WAIT_MS);
+
+        // 应用改动后的续跑：对比物品总数判断本轮是否真的移走（防卡死）
+        if (task.sub === 'applied') {
+            task.sub = null;
+            const countAfter = readLagerCount();
+            if (countAfter !== null && task.pagesBefore !== null && countAfter >= task.pagesBefore) {
+                task.stallCount++;
+                appendLog('WARNING', `第${task.roundNo}轮应用后物品数未减少（${task.pagesBefore} -> ${countAfter}），连续无进展${task.stallCount}次`);
+                if (task.stallCount >= 2) {
+                    appendLog('WARNING', `【${feat.title}】连续${task.stallCount}轮无进展，停止移动`);
+                    return 'advance';
+                }
+            } else {
+                task.stallCount = 0;
+                if (countAfter !== null) appendLog('INFO', `第${task.roundNo}轮完成，筛选视图剩余约${countAfter}件`);
+            }
+        }
+
+        // 全选框：无 = 筛选后已无剩余物品，正常结束
+        const checkbox = document.querySelector('thead input[name="doEquipItem_setter[2]"]');
+        if (!checkbox) {
+            appendLog('INFO', `【${feat.title}】没有可操作的物品，移动结束（共${task.roundNo}轮）`);
+            return 'advance';
+        }
+
+        const resumed = task.sub === 'setter_clicked';
+        task.sub = null;
+        if (!resumed) {
+            // 轮次上限防死循环（400轮=约2万件，对应 Python max_rounds）
+            if (task.roundNo >= ONEKEY_MOVE_MAX_ROUNDS) {
+                appendLog('WARNING', `【${feat.title}】已达轮次上限${ONEKEY_MOVE_MAX_ROUNDS}，提前结束`);
+                return 'advance';
+            }
+            task.roundNo++;
+            appendLog('INFO', `>>>全选(第${task.roundNo}轮)`);
+        }
+        if (!checkbox.checked) {
+            task.sub = 'setter_clicked';
+            if (await clickNav(task, checkbox)) return 'wait_page';
+            await sleep(500);
+        }
+        task.sub = null;
+
+        // 下拉选择目标仓库
+        const sel = document.querySelector('thead select[name="dummy"]');
+        if (!sel) {
+            appendLog('WARNING', '位置下拉框未找到，提前结束');
+            return 'advance';
+        }
+        appendLog('INFO', `>>>移动...(第${task.roundNo}轮)`);
+        sel.value = feat.target;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(600);
+
+        const apply = document.querySelector('input[value="应用改动"]');
+        if (!apply) {
+            appendLog('WARNING', '应用改动按钮未找到，提前结束');
+            return 'advance';
+        }
+        appendLog('INFO', `>>>应用...(第${task.roundNo}轮)`);
+        task.pagesBefore = readLagerCount();
+        task.sub = 'applied';
+        if (await clickNav(task, apply, true)) return 'wait_page';
+        await sleep(1000);
+        return 'repeat'; // 未导航（异常）：本页重跑本步骤
+    }
+
+    // 收尾导航（move 族回物品页 / cellar 族回对应仓库页，清除筛选）
+    async function okFinishNav(task, feat, url) {
+        if (task.sub === 'navigating') {
+            task.sub = null;
+            return 'done';
+        }
+        appendLog('INFO', `【${feat.title}】收尾: 导航清除筛选...`);
+        task.sub = 'navigating';
+        armLoadWatchdog();
+        location.href = url;
+        return 'wait_page';
+    }
+
+    // ----- cellar 族步骤 -----
+
+    // 进入对应仓库视图（fresh GET 重置该视图筛选，对应 Python
+    // navigate_to_groupcellar2）
+    async function okCellarReset(task, feat) {
+        if (task.sub === 'navigating') {
+            task.sub = null;
+            return 'advance';
+        }
+        appendLog('INFO', `【${feat.title}】导航到${feat.viewLabel}页面: ${feat.viewUrl}`);
+        task.sub = 'navigating';
+        armLoadWatchdog();
+        location.href = feat.viewUrl;
+        return 'wait_page';
+    }
+
+    // 读拥有者下拉选项、确定仓管、排出待处理成员顺序
+    // （对应 Python _read_owner_options + 第三步）
+    async function okCellarOwners(task, feat) {
+        await sleep(EXTRA_WAIT_MS);
+        const sel = document.querySelector(`select[name="${feat.ownerSelect}"]`);
+        if (!sel) {
+            appendLog('ERROR', `【${feat.title}】拥有者下拉未找到（不在${feat.viewLabel}页面？）`);
+            return 'halt';
+        }
+        const options = [...sel.options].map(o => ({ value: o.value, label: (o.textContent || '').trim() }));
+        appendLog('INFO', `拥有者下拉共${options.length}个选项`);
+        // 仓管名：GM 配置优先，默认 BOOM~；名字去空白比较（对应 Python _norm）
+        const keeperName = (gmGet(KEY_KEEPER, DEFAULT_KEEPER) || DEFAULT_KEEPER).trim();
+        const norm = s => (s || '').replace(/\s+/g, '');
+        const keeper = options.find(o => norm(o.label) === norm(keeperName));
+        if (!keeper) {
+            appendLog('ERROR', `【${feat.title}】拥有者下拉中未找到仓管[${keeperName}]`);
+            return 'halt';
+        }
+        task.keeper = keeper;
+        task.heroName = getHeroName();
+        // 跳过首项空值（不过滤），按下拉原顺序取非仓管成员
+        task.members = options.slice(1).filter(o => o.value !== keeper.value);
+        appendLog('INFO', `操作英雄: ${task.heroName || '未知'}，仓管: ${keeper.label}`);
+        appendLog('INFO', `待托付成员顺序: ${task.members.map(o => o.label).join(' → ')}`);
+        return 'advance';
+    }
+
+    // 当前成员筛选：拥有者下拉选成员 → 开始搜索
+    // （对应 Python _filter_cellar_by_owner）
+    async function okCellarFilter(task, feat) {
+        await sleep(EXTRA_WAIT_MS);
+        if (task.sub === 'searched') {
+            task.sub = null;
+            task.roundNo = 0;
+            appendLog('INFO', `已按拥有者[${task.members[task.memberIdx].label}]筛选完成`);
+            return 'advance';
+        }
+        const member = task.members[task.memberIdx];
+        if (!member) {
+            appendLog('ERROR', '成员下标越界');
+            return 'halt';
+        }
+        appendLog('INFO', `--- 处理成员: ${member.label} ---`);
+        const sel = document.querySelector(`select[name="${feat.ownerSelect}"]`);
+        if (!sel) {
+            appendLog('WARNING', '拥有者下拉未找到，终止');
+            return 'halt';
+        }
+        sel.value = member.value;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(500);
+
+        const searchBtn = findSearchButton();
+        if (!searchBtn) {
+            appendLog('WARNING', '搜索按钮未找到，跳过该成员');
+            return 'advance';
+        }
+        task.sub = 'searched';
+        if (await clickNav(task, searchBtn, true)) return 'wait_page';
+        return 'advance'; // 未导航（异常）：视为已筛选
+    }
+
+    // 当前成员多轮移交：勾选"移交给"全选 → 选仓管 → 应用改动
+    // （对应 Python _check_handover_all + _select_handover_target + _apply_handover）
+    async function okCellarRound(task, feat) {
+        await sleep(EXTRA_WAIT_MS);
+        const member = task.members[task.memberIdx];
+
+        // 应用改动后的续跑：对比总页数判断移交是否生效（防卡死）
+        if (task.sub === 'applied') {
+            task.sub = null;
+            const pag = readCellarPagination();
+            if (pag.total !== null && task.pagesBefore !== null && pag.total >= task.pagesBefore) {
+                task.stallCount++;
+                appendLog('WARNING', `第${task.roundNo}轮应用后总页数未减少（${task.pagesBefore} → ${pag.total}），连续无进展${task.stallCount}次`);
+                if (task.stallCount >= 2) {
+                    appendLog('WARNING', `[${member.label}]连续${task.stallCount}轮移交无进展，停止处理该成员`);
+                    return 'advance';
+                }
+            } else {
+                task.stallCount = 0;
+            }
+        }
+
+        // 单成员轮次上限
+        if (task.roundNo >= ONEKEY_CELLAR_MAX_ROUNDS) {
+            appendLog('WARNING', `[${member.label}]已达单成员轮次上限${ONEKEY_CELLAR_MAX_ROUNDS}，提前结束`);
+            return 'advance';
+        }
+
+        // 动态定位"移交给"列：无全选框 = 已移完或本就无物品，正常结束不报错
+        const handover = findHandoverSetter();
+        if (!handover.setter) {
+            if (task.roundNo === 0) {
+                appendLog('INFO', `[${member.label}]无物品，跳过`);
+            } else {
+                appendLog('INFO', `[${member.label}]物品已全部移交（共${task.roundNo}轮）`);
+            }
+            return 'advance';
+        }
+        task.roundNo++;
+        // 勾选全选框（客户端 JS setCheckboxes 联动，不触发表单提交）
+        handover.setter.click();
+        await sleep(500);
+
+        // 本页勾选件数与进度（当前x页/总x页）
+        let pageCount = 0;
+        if (handover.prefix) {
+            pageCount = [...document.querySelectorAll('input[type=checkbox]')]
+                .filter(c => c.name.indexOf(handover.prefix) === 0 && c.checked).length;
+        }
+        const pag = readCellarPagination();
+        appendLog('INFO', `[${feat.viewLabel}·${member.label}]第${task.roundNo}轮勾选${pageCount}件，进度: 第${pag.cur}页/共${pag.total}页`);
+
+        // 在"移交给"下拉中选择仓管（onchange 联动已勾选项的移交目标）
+        if (!handover.targetSel) {
+            appendLog('WARNING', '移交目标下拉未找到，跳过该成员');
+            return 'advance';
+        }
+        handover.targetSel.value = task.keeper.value;
+        handover.targetSel.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(500);
+
+        const apply = document.querySelector('input[value="应用改动"]');
+        if (!apply) {
+            appendLog('WARNING', '应用改动按钮未找到，跳过该成员');
+            return 'advance';
+        }
+        task.pagesBefore = pag.total;
+        task.memberCount += pageCount;
+        task.sub = 'applied';
+        if (await clickNav(task, apply, true)) return 'wait_page';
+        await sleep(1000);
+        return 'repeat'; // 未导航（异常）：本页重跑本步骤
+    }
+
+    // 成员收尾：打移交汇总日志（操作人员 谁的多少东西给了谁），推进到下一位；
+    // 全部完成则直接导航回仓库页清除筛选（wait_page 后由 ok_cellar_finish 置 done）
+    async function okCellarMemberEnd(task, feat) {
+        const member = task.members[task.memberIdx];
+        appendLog('INFO', `### 移交汇总: ${task.heroName || '?'} 将 [${feat.viewLabel}·${member.label}] 的 ${task.memberCount} 件物品移交给 ${task.keeper.label}`);
+        task.memberCount = 0;
+        task.roundNo = 0;
+        task.stallCount = 0;
+        task.memberIdx++;
+        if (task.memberIdx >= task.members.length) {
+            task.step = 'ok_cellar_finish';
+            task.sub = null;
+            appendLog('INFO', `【${feat.title}】收尾: 导航回${feat.viewLabel}页清除筛选...`);
+            armLoadWatchdog();
+            location.href = feat.viewUrl;
+            return 'wait_page';
+        }
+        return 'advance';
+    }
+
+    async function okCellarFinish(task, feat) {
+        await sleep(EXTRA_WAIT_MS);
+        return 'done';
+    }
+
+    // 一键任务的页面加载续跑入口（onPageLoaded 里调用，结构同 onSellPageLoaded）
+    function onOneKeyPageLoaded() {
+        const task = getOneKeyTask();
+        if (!task || !task.running) return;
+        const feat = ONEKEY_FEATURES[task.feature];
+        if (!feat) {
+            clearOneKeyTask();
+            releaseOwnership();
+            return;
+        }
+
+        // 会话过期检测
+        const info = loginFormInfo();
+        if (info.hasForm || info.onLoginPage) {
+            appendLog('ERROR', `会话已过期（跳转到登录页），【${feat.title}】任务终止。`);
+            stopOneKey('登录已过期');
+            return;
+        }
+
+        const owner = gmGet(KEY_OWNER, null);
+        if (owner && owner.id !== TAB_ID && Date.now() - (owner.heartbeat || 0) < HEARTBEAT_STALE_MS) {
+            return; // 其他标签页在执行
+        }
+        acquireOwnership();
+
+        // 错误页检测：刷新重试，上限 PAGE_RETRY_MAX 次
+        if (isErrorPage()) {
+            const n = (task.pageRetries || 0) + 1;
+            if (n > PAGE_RETRY_MAX) {
+                appendLog('ERROR', `连续 ${PAGE_RETRY_MAX} 次加载到错误页，【${feat.title}】任务终止。当前 URL: ${location.href}`);
+                stopOneKey('页面持续加载失败');
+                return;
+            }
+            task.pageRetries = n;
+            saveTaskAny(task);
+            appendLog('WARNING', `检测到错误页面，尝试刷新 (${n}/${PAGE_RETRY_MAX})...`);
+            armLoadWatchdog();
+            setTimeout(() => location.reload(), 2000);
+            return;
+        }
+        if (task.pageRetries) {
+            task.pageRetries = 0;
+            saveTaskAny(task);
+        }
+
+        // 看门狗强制恢复后的安全校验：落盘状态描述的页面与实际页面可能
+        // 不一致（筛选已丢失），一律回流程起点重做——各操作幂等
+        // （已移走/已移交的物品第二次全选时为空、自动跳过）
+        if (task.recovered) {
+            task.recovered = false;
+            task.step = 'ok_reset';
+            task.sub = null;
+            task.roundNo = 0;
+            task.stallCount = 0;
+            task.pagesBefore = null;
+            task.memberIdx = 0;
+            task.memberCount = 0;
+            task.members = [];
+            appendLog('WARNING', `恢复：【${feat.title}】从流程起点重做`);
+        }
+
+        appendLog('INFO', `页面就绪，继续一键步骤: ${task.step}${task.sub ? '/' + task.sub : ''}`);
+        setTimeout(() => runNextOneKeyStep(), EXTRA_WAIT_MS);
+    }
+
+    // ============================================================
     // 定时任务（对应 GUI 的启动定时 / 间隔设置）
     // ============================================================
 
@@ -2413,6 +3080,8 @@
         if (!next || Date.now() < next) return;
         const task = getTask();
         if (task && task.running) return; // 正在执行
+        const oneKey = getOneKeyTask();
+        if (oneKey && oneKey.running) return; // 一键任务正在执行
         // 先把下次时间占位，降低多标签页同时触发的概率
         gmSet(KEY_NEXT_RUN, Date.now() + getIntervalMin() * 60 * 1000);
         startHarvest(true);
@@ -2425,7 +3094,8 @@
     function onPageLoaded() {
         const task = getTask();
         if (!task || !task.running) {
-            // 收菜任务不在跑：检查是否有出售任务需要续跑
+            // 收菜任务不在跑：先看一键任务，再看出售任务是否需要续跑
+            onOneKeyPageLoaded();
             onSellPageLoaded();
             return;
         }
@@ -2590,6 +3260,54 @@
         btnSell.title = '按内置可卖清单圈选物品并按NPC价出售，自动轮询所有英雄';
         rowSell.appendChild(btnSell);
 
+        // 行1.6/1.7/1.8：一键整理五个功能 + 仓管输入（紧凑排布，与 Python GUI 分组一致）
+        const oneKeyBtn = (key, text) => {
+            const b = document.createElement('button');
+            b.textContent = text;
+            const feat = ONEKEY_FEATURES[key];
+            b.title = feat.flow === 'cellar'
+                ? `把${feat.viewLabel}里各成员的物品全部移交给仓管（仓管名见"团标入宝库"右侧输入框，默认 ${DEFAULT_KEEPER}）`
+                : `筛选${feat.filter === 'consumables' ? '耗材' : feat.filter === 'pieces' ? '镶嵌材料' : '团队物品'}并多轮移入${feat.targetName}，直到移完所有页`;
+            b.addEventListener('click', () => {
+                startOneKey(key);
+                refreshStatus();
+            });
+            return b;
+        };
+
+        // 行A：耗材入团仓 + 镶嵌入团仓
+        const rowA = document.createElement('div');
+        rowA.className = 'wod-hp-row';
+        rowA.appendChild(oneKeyBtn('consumables_to_group2', '耗材入团仓'));
+        rowA.appendChild(oneKeyBtn('pieces_to_group2', '镶嵌入团仓'));
+
+        // 行B：团标入宝库 + 仓管名输入（共享一行，紧凑）
+        const rowB = document.createElement('div');
+        rowB.className = 'wod-hp-row';
+        rowB.appendChild(oneKeyBtn('group_items_to_group', '团标入宝库'));
+        const lblKeeper = document.createElement('span');
+        lblKeeper.textContent = '仓管';
+        lblKeeper.style.fontSize = '11px';
+        const inputKeeper = document.createElement('input');
+        inputKeeper.type = 'text';
+        inputKeeper.value = gmGet(KEY_KEEPER, DEFAULT_KEEPER);
+        inputKeeper.title = '团仓/宝库托付仓管功能的目标英雄名';
+        inputKeeper.style.cssText = 'flex:1;min-width:0;background:#2a2c36;color:#d8d9dd;border:1px solid #3a3d47;border-radius:5px;padding:4px 6px;font-size:12px;';
+        inputKeeper.addEventListener('change', () => {
+            const v = (inputKeeper.value || '').trim();
+            gmSet(KEY_KEEPER, v || DEFAULT_KEEPER);
+            inputKeeper.value = v || DEFAULT_KEEPER;
+            appendLog('INFO', `托付仓管已设置为: ${v || DEFAULT_KEEPER}`);
+        });
+        rowB.appendChild(lblKeeper);
+        rowB.appendChild(inputKeeper);
+
+        // 行C：团仓托付仓管 + 宝库托付仓管
+        const rowC = document.createElement('div');
+        rowC.className = 'wod-hp-row';
+        rowC.appendChild(oneKeyBtn('groupcellar2_keeper', '团仓托付仓管'));
+        rowC.appendChild(oneKeyBtn('groupcellar_keeper', '宝库托付仓管'));
+
         // 行2：定时开关 + 间隔
         const row2 = document.createElement('div');
         row2.className = 'wod-hp-row';
@@ -2628,6 +3346,9 @@
         body.appendChild(status);
         body.appendChild(row1);
         body.appendChild(rowSell);
+        body.appendChild(rowA);
+        body.appendChild(rowB);
+        body.appendChild(rowC);
         body.appendChild(row2);
         body.appendChild(row3);
         body.appendChild(logBox);
@@ -2648,6 +3369,7 @@
         function refreshStatus() {
             const task = getTask();
             const sellTask = getSellTask();
+            const oneKeyTask = getOneKeyTask();
             const schedOn = gmGet(KEY_SCHED_ON, false);
             const next = gmGet(KEY_NEXT_RUN, 0);
             if (task && task.running) {
@@ -2655,6 +3377,14 @@
                 status.textContent = `收菜中: ${task.step}${task.sub ? '/' + task.sub : ''}` +
                     (task.cleanPhase ? ` clean:${task.cleanPhase}` : '') +
                     ` | 已处理 ${task.processed.length} 英雄`;
+            } else if (oneKeyTask && oneKeyTask.running) {
+                const feat = ONEKEY_FEATURES[oneKeyTask.feature];
+                const cellarInfo = oneKeyTask.flow === 'cellar' && oneKeyTask.members && oneKeyTask.members.length
+                    ? ` | 成员 ${Math.min(oneKeyTask.memberIdx + 1, oneKeyTask.members.length)}/${oneKeyTask.members.length}`
+                    : '';
+                dot.style.background = '#4caf50';
+                status.textContent = `一键[${feat.title}]: ${oneKeyTask.step}${oneKeyTask.sub ? '/' + oneKeyTask.sub : ''}` +
+                    ` 第${oneKeyTask.roundNo}轮` + cellarInfo;
             } else if (sellTask && sellTask.running) {
                 dot.style.background = '#4caf50';
                 status.textContent = `出售中: ${sellTask.step}${sellTask.sub ? '/' + sellTask.sub : ''}` +
@@ -2682,12 +3412,14 @@
         });
 
         btnStop.addEventListener('click', () => {
-            // 收菜、出售哪个在跑停哪个
+            // 一键、收菜、出售哪个在跑停哪个
             const task = getTask();
             const sellTask = getSellTask();
-            if (sellTask && sellTask.running) stopSell();
+            const oneKeyTask = getOneKeyTask();
+            if (oneKeyTask && oneKeyTask.running) stopOneKey();
+            else if (sellTask && sellTask.running) stopSell();
             else if (task && task.running) stopHarvest();
-            else { stopHarvest(); stopSell(); }
+            else { stopHarvest(); stopSell(); stopOneKey(); }
             refreshStatus();
         });
 
