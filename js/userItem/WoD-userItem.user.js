@@ -8,7 +8,7 @@
 // @require      https://code.jquery.com/jquery-3.6.0.min.js
 // @grant        none
 // @modifier     morningyet
-// @version      2026.08.18.2
+// @version      2026.12.18.1
 // @updateURL    https://raw.githubusercontent.com/morningyet/my-wod-automation/master/js/userItem/WoD-userItem.user.js
 // @downloadURL  https://raw.githubusercontent.com/morningyet/my-wod-automation/master/js/userItem/WoD-userItem.user.js
 // ==/UserScript==
@@ -112,7 +112,8 @@
     ".*刺青",
     ".*装有.*",
     ".*南瓜汁",
-    ".*联盟信物"
+    ".*联盟信物",
+    ".*种子.*"
   ];
 
   let fullHeroArr = [];
